@@ -20,6 +20,7 @@ import json
 import time
 import base64
 import binascii
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,8 @@ from openai_web_design_runner.prompt_loader import load_web_design_bundle, promp
 
 
 _LOG_FILE: Path | None = None
+_FORBIDDEN_FRONTEND_PREFIXES = ("node_modules/", "dist/", ".next/", "build/")
+_REQUIRED_FRONTEND_FILES = ("package.json", "README.md")
 
 
 def _log(msg: str) -> None:
@@ -439,6 +442,192 @@ def _validate_chunk_files(files: list[dict[str, Any]], expected_paths: list[str]
     return None
 
 
+def _validate_manifest_paths(paths: list[str]) -> str | None:
+    """校验 frontend manifest 路径，避免危险路径和无效产物。"""
+    clean_paths = [p.strip() for p in paths if p.strip()]
+    if len(set(clean_paths)) != len(clean_paths):
+        return "manifest 存在重复 path"
+    for required in _REQUIRED_FRONTEND_FILES:
+        if required not in clean_paths:
+            return f"manifest 缺少必需文件: {required}"
+    for p in clean_paths:
+        if p.startswith("/") or p.startswith("../") or "/../" in p:
+            return f"manifest path 非法: {p}"
+        if any(p.startswith(prefix) for prefix in _FORBIDDEN_FRONTEND_PREFIXES):
+            return f"manifest path 不允许: {p}"
+    return None
+
+
+def _validate_frontend_files_semantics(fe_root: Path) -> None:
+    """校验 frontend 关键文件语义（重点是 package.json）。"""
+    pkg_path = fe_root / "package.json"
+    if not pkg_path.is_file():
+        raise ValueError("03_frontend 缺少 package.json")
+    for required in _REQUIRED_FRONTEND_FILES:
+        if not (fe_root / required).is_file():
+            raise ValueError(f"03_frontend 缺少必需文件: {required}")
+
+    try:
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"package.json 不是合法 JSON: {exc}") from exc
+    if not isinstance(pkg, dict):
+        raise ValueError("package.json 顶层必须是对象")
+    if not str(pkg.get("name", "")).strip():
+        raise ValueError("package.json 缺少 name")
+    scripts = pkg.get("scripts")
+    if not isinstance(scripts, dict):
+        raise ValueError("package.json 缺少 scripts 对象")
+    if not str(scripts.get("dev", "")).strip():
+        raise ValueError("package.json scripts 缺少 dev")
+
+
+def _run_npm_install_probe(fe_root: Path) -> str | None:
+    """执行 npm dry-run 探针，返回错误字符串；None 表示通过。"""
+    try:
+        proc = subprocess.run(
+            [
+                "npm",
+                "install",
+                "--dry-run",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ],
+            cwd=str(fe_root),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        return f"npm 不可用: {exc}"
+    except subprocess.TimeoutExpired:
+        return "npm install --dry-run 超时（180s）"
+
+    if proc.returncode == 0:
+        return None
+    msg = (proc.stderr or proc.stdout or "").strip()
+    if len(msg) > 4000:
+        msg = msg[:3200] + "\n...[truncated]...\n" + msg[-600:]
+    return f"npm install dry-run 失败（exit={proc.returncode}）:\n{msg}"
+
+
+def _user_frontend_repair_files(
+    *,
+    files_manifest: list[dict[str, Any]],
+    repair_paths: list[str],
+    error_reason: str,
+    existing_files: dict[str, str],
+) -> str:
+    """Frontend 修复 prompt：仅修指定文件，不重建整个项目。"""
+    manifest_json = json.dumps(files_manifest, ensure_ascii=False, indent=2)
+    repair_json = json.dumps(repair_paths, ensure_ascii=False, indent=2)
+    existing_json = json.dumps(existing_files, ensure_ascii=False, indent=2)
+    return f"""你正在执行 Frontend 修复步骤。请只修复指定文件，其他文件保持不变。
+
+**只输出一个 JSON 对象**（不要 Markdown 围栏），结构必须是：
+{{
+  "files": [
+    {{
+      "path": "相对 03_frontend 的路径",
+      "content_b64": "UTF-8 文件内容的 base64 编码"
+    }}
+  ]
+}}
+
+硬约束：
+- 只返回 repair_paths 中的文件，不能多也不能少
+- 必须使用 content_b64，不要返回 content
+- 不要任何解释、不要额外字段
+
+## 当前错误
+```text
+{error_reason}
+```
+
+## 全量文件清单（供一致性参考）
+```json
+{manifest_json}
+```
+
+## 需要修复的路径
+```json
+{repair_json}
+```
+
+## 现有文件内容（原文）
+```json
+{existing_json}
+```
+"""
+
+
+def _repair_frontend_installability(
+    *,
+    cli: OpenAI,
+    model: str,
+    system: str,
+    case_root: Path,
+    files_manifest: list[dict[str, Any]],
+    max_attempts: int = 3,
+) -> None:
+    """当 npm 探针失败时，定点修复关键文件并重试。"""
+    fe_root = case_root / "03_frontend"
+    repair_paths = ["package.json"]
+    if (fe_root / "tsconfig.json").is_file():
+        repair_paths.append("tsconfig.json")
+
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        _validate_frontend_files_semantics(fe_root)
+        install_err = _run_npm_install_probe(fe_root)
+        if install_err is None:
+            _log(f"stage=Frontend install_probe_ok attempt={attempt}")
+            return
+        last_err = install_err
+        _log(f"stage=Frontend install_probe_failed attempt={attempt} err={install_err[:200]}")
+
+        existing_files: dict[str, str] = {}
+        for rel in repair_paths:
+            p = fe_root / rel
+            if p.is_file():
+                existing_files[rel] = p.read_text(encoding="utf-8", errors="replace")
+            else:
+                existing_files[rel] = ""
+        repair_user = _user_frontend_repair_files(
+            files_manifest=files_manifest,
+            repair_paths=repair_paths,
+            error_reason=install_err,
+            existing_files=existing_files,
+        )
+        _raw_fix, fix_data = _chat_json_with_retry(
+            cli,
+            model=model,
+            system=system,
+            user=repair_user,
+            stage=f"Frontend(repair:{attempt})",
+        )
+        files = fix_data.get("files") or []
+        if not isinstance(files, list):
+            raise ValueError("Frontend 修复输出 files 不是数组")
+        err = _validate_chunk_files(files, repair_paths)
+        if err is not None:
+            raise ValueError(f"Frontend 修复输出非法: {err}")
+        for item in files:
+            rel = str(item.get("path", "")).lstrip("/")
+            dst = fe_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            b64 = _normalize_b64(str(item["content_b64"]))
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except binascii.Error as exc:
+                raise ValueError(f"Frontend 修复 content_b64 非法 path={rel}: {exc}") from exc
+            dst.write_bytes(raw)
+
+    raise ValueError(f"Frontend 安装探针多次修复后仍失败: {last_err}")
+
+
 def _read_pm(case_root: Path) -> dict[str, Any]:
     """续跑时读取已存在 PM 产物。"""
     pm = case_root / "01_pm"
@@ -634,6 +823,9 @@ def run_pipeline_for_item(
     ]
     if not chunk_paths:
         raise ValueError("Frontend manifest 中没有有效 path")
+    manifest_err = _validate_manifest_paths(chunk_paths)
+    if manifest_err is not None:
+        raise ValueError(f"Frontend manifest 非法: {manifest_err}")
     _log(f"stage=Frontend manifest_files={len(chunk_paths)}")
 
     all_files: list[dict[str, Any]] = []
@@ -680,6 +872,14 @@ def run_pipeline_for_item(
         "files": all_files,
     }
     _write_frontend(case_root, f_data)
+    _repair_frontend_installability(
+        cli=cli,
+        model=mdl,
+        system=sys_f,
+        case_root=case_root,
+        files_manifest=files_manifest,
+        max_attempts=3,
+    )
     _log(f"stage=Frontend files_written={len(all_files)}")
     _log(f"stage=Frontend done elapsed={time.perf_counter() - f_start:.2f}s")
 
